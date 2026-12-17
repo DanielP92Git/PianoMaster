@@ -6,6 +6,8 @@ import { useMicSignal } from "../../../hooks/useMicSignal";
  * Live mic status for Notes Recognition listen mode: level meter + the last
  * note the game heard.
  *
+ * Display only (pointer-events-none): taps pass through to whatever is under it.
+ *
  * Lives in its own component on purpose: the level updates ~15 times a second,
  * and subscribing here means only this pill re-renders — not the whole game.
  */
@@ -15,7 +17,7 @@ export function MicStatusPill({ subscribe, heardLabel }) {
 
   return (
     <div
-      className="flex min-w-0 items-center gap-2 rounded-full border border-white/20 bg-indigo-950/70 px-3 py-2 text-white shadow-lg backdrop-blur-md"
+      className="pointer-events-none flex min-w-0 items-center gap-2 rounded-full border border-white/20 bg-indigo-950/70 px-3 py-2 text-white shadow-lg backdrop-blur-md"
       role="status"
       aria-label={t("games.micMode.listening")}
     >

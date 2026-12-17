@@ -376,13 +376,13 @@ describe("NotesRecognitionGame — question order", () => {
   it("never shows the same note twice in a row", async () => {
     await startFreePlay({
       clef: "Treble",
-      selectedNotes: ["C4", "D4"],
+      selectedNotes: ["C4", "D4", "E4"],
       timedMode: false,
     });
 
     let previous = screen.getByTestId("question").textContent;
     for (let i = 0; i < 12; i++) {
-      const label = previous === "C4" ? "C" : "D";
+      const label = previous[0];
       const button = screen
         .getAllByRole("button")
         .find((b) => b.textContent === label && !b.disabled);

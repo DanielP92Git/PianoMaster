@@ -96,6 +96,12 @@ describe("pickNextNote", () => {
     expect(pickNextNote([{ pitch: "C4" }], { pitch: "C4" }).pitch).toBe("C4");
   });
 
+  it("may repeat with two notes, so they do not simply alternate", () => {
+    const two = [{ pitch: "C4" }, { pitch: "D4" }];
+    expect(pickNextNote(two, { pitch: "C4" }, () => 0).pitch).toBe("C4");
+    expect(pickNextNote(two, { pitch: "C4" }, () => 0.99).pitch).toBe("D4");
+  });
+
   it("picks from the whole pool when there is no previous note", () => {
     expect(pickNextNote(pool, null, () => 0).pitch).toBe("C4");
     expect(pickNextNote(pool, null, () => 0.99).pitch).toBe("E4");

@@ -69,14 +69,15 @@ export function mergeExtraNotes(baseNotes, extraNotes, defaultClef) {
 }
 
 /**
- * Pick the next question. Never repeats the previous note when the pool has
- * another one to offer, so the child always sees the staff change.
+ * Pick the next question. With three or more notes it never repeats the
+ * previous one. With two it may: forbidding repeats there would make the
+ * notes strictly alternate, and the child could answer without reading.
  */
 export function pickNextNote(pool, previousNote, random = Math.random) {
   if (!Array.isArray(pool) || pool.length === 0) return undefined;
   const previousPitch = pitchOf(previousNote);
   const candidates =
-    previousPitch == null
+    previousPitch == null || pool.length < 3
       ? pool
       : pool.filter((note) => pitchOf(note) !== previousPitch);
   const source = candidates.length > 0 ? candidates : pool;

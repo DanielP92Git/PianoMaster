@@ -771,6 +771,9 @@ export function NotesRecognitionGame() {
   // True once the end-of-game sequence has run; makes handleGameOver one-shot.
   const gameOverFiredRef = useRef(false);
   const answerLockedRef = useRef(false);
+  // Bumped for every question shown, so asking the same note again still
+  // re-animates the card and restarts the speed-bonus clock.
+  const [questionSerial, setQuestionSerial] = useState(0);
   // Listen mode feedback: octave hint ("right note, try lower") and mic errors
   const [micHint, setMicHint] = useState(null);
   const [micError, setMicError] = useState(false);
@@ -858,13 +861,25 @@ export function NotesRecognitionGame() {
 
       const load = (async () => {
         try {
-          const ctx =
-            audioContextProviderRef?.current || getOrCreateAudioContext();
-          if (!ctx) return;
           const soundModule = await importFunc();
           const response = await fetch(soundModule.default);
           const data = await response.arrayBuffer();
-          noteBuffersRef.current[audioKey] = await ctx.decodeAudioData(data);
+
+          // Pick the context only now, after the download: the provider can
+          // close and replace its context while we were fetching (it does on
+          // every StrictMode remount), and decoding on a closed context
+          // never settles.
+          let ctx = audioContextProviderRef?.current;
+          if (!ctx || ctx.state === "closed") ctx = getOrCreateAudioContext();
+          if (!ctx) return;
+
+          // A decode that hangs must not block later retries of this key.
+          noteBuffersRef.current[audioKey] = await Promise.race([
+            ctx.decodeAudioData(data),
+            new Promise((_, reject) =>
+              setTimeout(() => reject(new Error("decode timed out")), 8000)
+            ),
+          ]);
         } catch (error) {
           console.warn(`Failed to preload sound for ${audioKey}:`, error);
         } finally {
@@ -974,7 +989,7 @@ export function NotesRecognitionGame() {
       sessionExtraNotesRef.current,
       basePoolRef.current[0]?.__clef || "treble"
     );
-    // Never show the same note twice in a row when there is another to ask.
+    // Avoids an immediate repeat when the pool is big enough (see pickNextNote).
     return pickNextNote(pool, currentNoteRef.current);
   }, []);
 
@@ -1501,6 +1516,7 @@ export function NotesRecognitionGame() {
         isCorrect: null,
       });
       setMicHint(null);
+      setQuestionSerial((serial) => serial + 1);
       updateProgress({ currentNote: nextNote });
     },
     [updateProgress]
@@ -1731,6 +1747,8 @@ export function NotesRecognitionGame() {
     progress.currentNote?.pitch,
     progress.currentNote?.englishName,
     progress.currentNote?.note,
+    // also flash when the same note is asked again
+    questionSerial,
   ]);
 
   // Reset question start time whenever a new note appears (for speed bonus measurement)
@@ -1738,7 +1756,7 @@ export function NotesRecognitionGame() {
     if (progress.currentNote && progress.isStarted) {
       questionStartTimeRef.current = performance.now();
     }
-  }, [progress.currentNote, progress.isStarted]);
+  }, [progress.currentNote, progress.isStarted, questionSerial]);
 
   useEffect(() => {
     if (!variantModal) return;
@@ -2339,7 +2357,8 @@ export function NotesRecognitionGame() {
             <div className="mt-4 flex min-h-0 flex-1 flex-col gap-3 overflow-hidden lg:grid lg:flex-none lg:grid-cols-[0.95fr_1.05fr] lg:items-start landscape:mt-2 landscape:grid landscape:flex-none landscape:grid-cols-[0.95fr_1.05fr] landscape:items-start landscape:gap-2">
               {/* Note hero card */}
               <motion.div
-                key={`${progress.currentNote?.pitch || progress.currentNote?.englishName || progress.currentNote?.note || "none"}`}
+                // Question number in the key: a repeated note still animates in
+                key={`${questionSerial}-${progress.currentNote?.pitch || progress.currentNote?.englishName || progress.currentNote?.note || "none"}`}
                 initial={reduce ? false : { opacity: 0.9, y: 8, scale: 0.98 }}
                 animate={
                   reduce ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }
@@ -2406,7 +2425,7 @@ export function NotesRecognitionGame() {
               the mic on never pushes the staff or the answers around. */}
           {SHOW_LISTEN_BUTTON && progress.isStarted && !progress.isFinished && (
             <div
-              className={`fixed bottom-6 z-50 flex max-w-[calc(100vw-3rem)] flex-col gap-2 ${isRTL ? "left-6 items-start" : "right-6 items-end"}`}
+              className={`fixed bottom-6 z-50 flex max-w-[calc(100vw-3rem)] flex-col gap-2 ${isRTL ? "left-6" : "right-6"} items-end`}
             >
               {micError && !isListening && (
                 <div
@@ -2416,7 +2435,11 @@ export function NotesRecognitionGame() {
                   {t("games.micMode.unavailable")}
                 </div>
               )}
-              <div className="flex items-center gap-2">
+              {/* Portrait: status above the button, so the pair stays narrow
+                  and leaves the answer buttons reachable. */}
+              <div
+                className={`flex flex-col items-end gap-2 landscape:flex-row landscape:items-center`}
+              >
                 {isListening && (
                   <MicStatusPill
                     subscribe={micSubscribe}
