@@ -491,7 +491,8 @@ describe("NotesRecognitionGame — listen (mic) mode", () => {
   });
 
   it("unlocks the answer buttons when the mic is turned off mid-feedback", async () => {
-    const view = await startTrail(["C4", "D4"]);
+    // Three notes: the next question is then guaranteed to differ
+    const view = await startTrail(["C4", "D4", "E4"]);
     await advance(300);
     const first = screen.getByTestId("question").textContent;
 
