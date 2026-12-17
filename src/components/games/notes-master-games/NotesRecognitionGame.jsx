@@ -25,8 +25,18 @@ import { useLandscapeLock } from "../../../hooks/useLandscapeLock";
 import { useRotatePrompt } from "../../../hooks/useRotatePrompt";
 import { RotatePromptOverlay } from "../../orientation/RotatePromptOverlay";
 import { useMicNoteInput } from "../../../hooks/useMicNoteInput";
-import { useMicSignal } from "../../../hooks/useMicSignal";
-import { calcMicTimingFromBpm } from "../../../hooks/micInputPresets";
+import { MicDebugPanel } from "../sight-reading-game/components/MicOverlays";
+import { isMicDebugEnabled } from "../../../utils/micDebug";
+import { MIC_INPUT_PRESETS } from "../../../hooks/micInputPresets";
+import { MicStatusPill } from "./MicStatusPill";
+import {
+  classifyMicNote,
+  findNoteForPitch,
+  isDecayEcho,
+  buildQuestionPool,
+  mergeExtraNotes,
+  pickNextNote,
+} from "./notesRecognitionLogic";
 import { useAudioContext } from "../../../contexts/AudioContextProvider";
 import { AudioInterruptedOverlay } from "../shared/AudioInterruptedOverlay.jsx";
 import { ProgressBar } from "../shared/hud/ProgressBar";
@@ -44,8 +54,13 @@ import { StreakBrightnessOverlay } from "../shared/hud/StreakBrightnessOverlay";
 const trebleNotes = TREBLE_NOTES;
 const bassNotes = BASS_NOTES;
 
-// Audio level threshold for note release detection (percentage)
-const RELEASE_THRESHOLD = 1.5; // 1.5% - low enough to catch release, high enough to avoid background noise
+// Listen mode: how long answer feedback stays up before the next question.
+// The game waits for the played note to stop (so its ringing tail can't be
+// scored against the next question), within these bounds.
+const MIC_FEEDBACK_MIN_MS = 600;
+const MIC_RELEASE_FALLBACK_MS = 2500;
+// A note-on this soon after a new question appears belongs to the old one.
+const MIC_NEW_QUESTION_GUARD_MS = 250;
 
 const NOTE_AUDIO_LOADERS = {
   B0: () => import("../../../assets/sounds/piano/B0.wav"),
@@ -174,16 +189,6 @@ const isAccidentalPitch = (pitch) => {
   return p.includes("#") || p.includes("b");
 };
 
-const naturalBasePitch = (pitch) => {
-  if (!pitch) return null;
-  const raw = String(pitch).trim().replace(/\s+/g, "");
-  // Eb4 -> E4, F#3 -> F3, C4 -> C4
-  const match = raw.match(/^([A-Ga-g])([#b]?)(\d)$/);
-  if (!match) return raw;
-  const [, letter, , octave] = match;
-  return `${letter.toUpperCase()}${octave}`;
-};
-
 const SHARP_TO_FLAT_MAP = {
   C: "Db",
   D: "Eb",
@@ -264,6 +269,7 @@ const getAudioConfigForNote = (note, clefType) => {
 };
 
 const NOTE_ORDER_SEQUENCE = ["C", "D", "E", "F", "G", "A", "B"];
+const ALL_NOTES = [...trebleNotes, ...bassNotes];
 
 const getBaseLetterFromNote = (noteObj) => {
   if (!noteObj) return "";
@@ -388,8 +394,12 @@ export function NotesRecognitionGame() {
   const useHebrewNoteLabels = i18n.language === "he";
   const SHOW_LISTEN_BUTTON = true;
   const [isNavigating] = useState(false);
-  const [preloadedSounds, setPreloadedSounds] = useState({});
-  const currentAudioRef = useRef(null);
+  // Piano samples decoded into AudioBuffers (key → buffer) and the voice that
+  // is currently sounding. Played through the shared AudioContext: starts
+  // immediately, unlike HTMLAudio which lags noticeably on iOS.
+  const noteBuffersRef = useRef({});
+  const noteLoadsRef = useRef({});
+  const noteVoiceRef = useRef(null);
   const [noteFlash, setNoteFlash] = useState(false);
 
   // Game settings with defaults
@@ -419,6 +429,34 @@ export function NotesRecognitionGame() {
     ]
   );
 
+  // Trail / daily-challenge sessions ask exactly these pitches (set by
+  // startGame). null in free play, where the settings selection applies.
+  const [exactPitches, setExactPitches] = useState(null);
+
+  // The notes this session asks, before auto-grow extras. One source for the
+  // questions, the answer buttons and sound preloading.
+  const basePool = useMemo(
+    () =>
+      buildQuestionPool({
+        clef: settings.clef,
+        trebleNotes,
+        bassNotes,
+        selectedNotes: normalizedSelectedNotes,
+        enableSharps: settings.enableSharps,
+        enableFlats: settings.enableFlats,
+        exactPitches,
+      }),
+    [
+      settings.clef,
+      settings.enableSharps,
+      settings.enableFlats,
+      normalizedSelectedNotes,
+      exactPitches,
+    ]
+  );
+  const basePoolRef = useRef(basePool);
+  basePoolRef.current = basePool;
+
   // Ref for current note — keeps mic callback in sync with displayed question.
   // The callback chain (useMicNoteInput → usePitchDetection → rAF loop) can
   // hold stale closures, so we read from a ref instead of the closure value.
@@ -429,6 +467,9 @@ export function NotesRecognitionGame() {
     useGameProgress();
   currentNoteRef.current = progress.currentNote;
   totalQuestionsRef.current = progress.totalQuestions;
+  // Latest progress for callbacks that fire from timers / the mic loop.
+  const progressRef = useRef(progress);
+  progressRef.current = progress;
 
   // Use the centralized sounds hook
   const {
@@ -437,6 +478,10 @@ export function NotesRecognitionGame() {
     playVictorySound,
     playGameOverSound,
   } = useSounds();
+
+  // Pause overlay (trail / daily challenge). Declared up here because the
+  // session-timeout effect below depends on it.
+  const [isPaused, setIsPaused] = useState(false);
 
   // Session timeout controls - pause timer during active gameplay
   let pauseTimer = useCallback(() => {}, []);
@@ -452,14 +497,26 @@ export function NotesRecognitionGame() {
   // Pause/resume inactivity timer based on game state
   useEffect(() => {
     // Game is active when started and not finished
-    const isGameActive = progress.isStarted && !progress.isFinished;
+    // A paused game counts as idle, so a walked-away child still gets logged out.
+    const isGameActive =
+      progress.isStarted &&
+      !progress.isFinished &&
+      !isPaused &&
+      !progress.showSettingsModal;
     if (isGameActive) {
       pauseTimer();
     } else {
       resumeTimer();
     }
     return () => resumeTimer(); // Always resume on unmount
-  }, [progress.isStarted, progress.isFinished, pauseTimer, resumeTimer]);
+  }, [
+    progress.isStarted,
+    progress.isFinished,
+    progress.showSettingsModal,
+    isPaused,
+    pauseTimer,
+    resumeTimer,
+  ]);
 
   // Track if we should auto-start from trail
   const hasAutoStartedRef = useRef(false);
@@ -475,16 +532,65 @@ export function NotesRecognitionGame() {
     // Reset game state to prevent stuck UI from previous node
     setGameOver(false);
     isGameEndingRef.current = false;
+    gameOverFiredRef.current = false;
+    setIsPaused(false);
     setAnswerFeedback({
       selectedNote: null,
       correctNote: null,
       isCorrect: null,
     });
-    setWaitingForRelease(false);
-    setPendingNextNote(null);
+    clearMicAdvance();
+    answerLockedRef.current = false;
     setVariantModal(null);
     setDetectedNote(null);
+    setMicHint(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- clearMicAdvance is a stable ref-only helper declared below
   }, [nodeId, resetProgress]);
+
+  // Settings for a trail-node session. Discovery nodes start with context
+  // notes visible; focus notes are hidden and revealed via combo milestones.
+  const prepareTrailSession = () => {
+    const { initialNotes, hiddenNotes } = buildInitialTrailPool(nodeId);
+    hiddenNodeNotesRef.current = hiddenNotes;
+    const visibleNotes =
+      initialNotes.length > 0 ? initialNotes : nodeConfig?.notePool || [];
+    return {
+      clef: nodeConfig?.clef || "treble",
+      selectedNotes: visibleNotes,
+      exactPitches: visibleNotes,
+      timedMode:
+        nodeConfig?.timeLimit !== null && nodeConfig?.timeLimit !== undefined,
+      timeLimit: nodeConfig?.timeLimit || 45,
+      enableSharps: trailEnableSharps,
+      enableFlats: trailEnableFlats,
+    };
+  };
+
+  const buildChallengeSettings = () => ({
+    clef: challengeConfig?.clef || "treble",
+    selectedNotes: challengeConfig?.notePool || [],
+    exactPitches: challengeConfig?.notePool || [],
+    timedMode: !!challengeConfig?.timeLimit,
+    timeLimit: challengeConfig?.timeLimit || 60,
+    enableSharps: false,
+    enableFlats: false,
+  });
+
+  // "Try again" / "Play again" on the end screens. Trail and challenge
+  // sessions restart with the same fixed settings (they have no settings
+  // screen to fall back to); free play returns to the settings screen.
+  const handlePlayAgain = () => {
+    if (nodeConfig || (challengeMode && challengeConfig)) {
+      const sessionSettings = nodeConfig
+        ? prepareTrailSession()
+        : buildChallengeSettings();
+      updateSettings(sessionSettings);
+      startGame(sessionSettings);
+      return;
+    }
+    resetProgress();
+    resetSettings();
+  };
 
   // Auto-configure and auto-start from trail node
   useEffect(() => {
@@ -498,21 +604,7 @@ export function NotesRecognitionGame() {
 
       hasAutoStartedRef.current = true;
 
-      // Build initial pool: discovery nodes start with context notes visible,
-      // focus notes hidden and revealed progressively via combo milestones.
-      const { initialNotes, hiddenNotes } = buildInitialTrailPool(nodeId);
-      hiddenNodeNotesRef.current = hiddenNotes;
-
-      const trailSettings = {
-        clef: nodeConfig.clef || "treble",
-        selectedNotes:
-          initialNotes.length > 0 ? initialNotes : nodeConfig.notePool || [],
-        timedMode:
-          nodeConfig.timeLimit !== null && nodeConfig.timeLimit !== undefined,
-        timeLimit: nodeConfig.timeLimit || 45,
-        enableSharps: trailEnableSharps,
-        enableFlats: trailEnableFlats,
-      };
+      const trailSettings = prepareTrailSession();
 
       // Update settings and hide settings modal
       updateSettings(trailSettings);
@@ -531,14 +623,7 @@ export function NotesRecognitionGame() {
     if (challengeMode && challengeConfig && !hasAutoStartedRef.current) {
       hasAutoStartedRef.current = true;
 
-      const challengeSettings = {
-        clef: challengeConfig.clef || "treble",
-        selectedNotes: challengeConfig.notePool || [],
-        timedMode: !!challengeConfig.timeLimit,
-        timeLimit: challengeConfig.timeLimit || 60,
-        enableSharps: false,
-        enableFlats: false,
-      };
+      const challengeSettings = buildChallengeSettings();
 
       updateSettings(challengeSettings);
       updateProgress({ showSettingsModal: false });
@@ -632,6 +717,7 @@ export function NotesRecognitionGame() {
     requestMic,
     releaseMic,
     audioContextRef: audioContextProviderRef,
+    getOrCreateAudioContext,
     isInterrupted,
     handleTapToResume,
   } = useAudioContext();
@@ -640,6 +726,32 @@ export function NotesRecognitionGame() {
   // Ref to track mic listening state — avoids TDZ since useMicNoteInput
   // is called after playSound (which needs to check listening state)
   const isListeningRef = useRef(false);
+  // True while a pause / settings / interruption overlay freezes the game
+  const inputBlockedRef = useRef(false);
+
+  // Fade out the piano note that is sounding (a hard stop clicks).
+  const stopNoteSound = useCallback(() => {
+    const voice = noteVoiceRef.current;
+    noteVoiceRef.current = null;
+    if (!voice) return;
+    try {
+      const ctx = voice.gain.context;
+      voice.gain.gain.setTargetAtTime(0, ctx.currentTime, 0.015);
+      voice.source.stop(ctx.currentTime + 0.12);
+    } catch {
+      // Already stopped or context closed
+    }
+  }, []);
+
+  // Drop any queued listen-mode advance (new game, new node, mic off).
+  const clearMicAdvance = useCallback(() => {
+    if (micAdvanceTimerRef.current) {
+      clearTimeout(micAdvanceTimerRef.current);
+      micAdvanceTimerRef.current = null;
+    }
+    waitingForReleaseRef.current = false;
+    pendingNextNoteRef.current = null;
+  }, []);
 
   // State for button highlighting feedback
   const [answerFeedback, setAnswerFeedback] = useState({
@@ -648,13 +760,23 @@ export function NotesRecognitionGame() {
     isCorrect: null,
   });
 
-  // State for note release detection in Listen mode
-  const [waitingForRelease, setWaitingForRelease] = useState(false);
+  // Listen mode: after a mic answer the game waits for the note to be released
+  // before showing the next question. Refs only — nothing here needs a render.
   const waitingForReleaseRef = useRef(false);
-  const lastScoredRef = useRef({ pitch: null, time: 0 });
-  waitingForReleaseRef.current = waitingForRelease;
+  const pendingNextNoteRef = useRef(null);
+  const micScoredAtRef = useRef(0);
+  const micAdvanceTimerRef = useRef(null);
+  const lastScoredRef = useRef({ pitch: null, level: 0, time: 0 });
   const isGameEndingRef = useRef(false);
-  const [pendingNextNote, setPendingNextNote] = useState(null);
+  // True once the end-of-game sequence has run; makes handleGameOver one-shot.
+  const gameOverFiredRef = useRef(false);
+  const answerLockedRef = useRef(false);
+  // Bumped for every question shown, so asking the same note again still
+  // re-animates the card and restarts the speed-bonus clock.
+  const [questionSerial, setQuestionSerial] = useState(0);
+  // Listen mode feedback: octave hint ("right note, try lower") and mic errors
+  const [micHint, setMicHint] = useState(null);
+  const [micError, setMicError] = useState(false);
   const [variantModal, setVariantModal] = useState(null);
   const baseNotesRegionRef = useRef(null);
   const variantPopoverRef = useRef(null);
@@ -684,10 +806,13 @@ export function NotesRecognitionGame() {
   const [showNewNoteBanner, setShowNewNoteBanner] = useState(false);
   const [newNoteBannerKey, setNewNoteBannerKey] = useState(0);
 
-  // Fire activation sound — standalone Web Audio oscillator (does NOT use useSounds to avoid mutual-pause conflict)
+  // Fire activation sound — Web Audio oscillator on the shared AudioContext
+  // (does NOT use useSounds to avoid mutual-pause conflict). Opening a new
+  // context per sound is slow and iOS caps how many can exist.
   const playFireSound = useCallback(() => {
     try {
-      const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const audioCtx = getOrCreateAudioContext();
+      if (!audioCtx) return;
       const osc = audioCtx.createOscillator();
       const gain = audioCtx.createGain();
       osc.type = "sine";
@@ -702,17 +827,17 @@ export function NotesRecognitionGame() {
       gain.connect(audioCtx.destination);
       osc.start(audioCtx.currentTime);
       osc.stop(audioCtx.currentTime + 0.3);
-      // Close context after sound finishes to free resources
-      setTimeout(() => audioCtx.close().catch(() => {}), 500);
     } catch {
       // Sound is non-critical — fail silently
     }
-  }, []);
+  }, [getOrCreateAudioContext]);
 
   // Timer implementation
   const [timeRemaining, setTimeRemaining] = useState(45);
-  const [isTimerActive, setIsTimerActive] = useState(false);
-  const timerRef = useRef(null);
+  const timeRemainingRef = useRef(45);
+  timeRemainingRef.current = timeRemaining;
+  const timedModeRef = useRef(false);
+  timedModeRef.current = !!settings.timedMode;
 
   // Format time as MM:SS
   const formattedTime = useMemo(() => {
@@ -723,110 +848,65 @@ export function NotesRecognitionGame() {
       .padStart(2, "0")}`;
   }, [timeRemaining]);
 
-  // Pause the game timer (distinct from session timeout pauseTimer)
-  const pauseGameTimer = useCallback(() => {
-    if (timerRef.current) {
-      clearInterval(timerRef.current);
-      timerRef.current = null;
-      setIsTimerActive(false);
-    }
-  }, []);
-
   // Reset the timer
   const resetTimer = useCallback((newTime = 45) => {
-    if (timerRef.current) {
-      clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
     setTimeRemaining(newTime);
-    setIsTimerActive(false);
   }, []);
 
-  // Preload piano sounds for instant playback
-  useEffect(() => {
-    let cancelled = false;
+  // Decode one piano sample into the shared AudioContext (cached per key).
+  const loadNoteBuffer = useCallback(
+    (audioKey, importFunc) => {
+      if (noteBuffersRef.current[audioKey]) return Promise.resolve();
+      if (noteLoadsRef.current[audioKey]) return noteLoadsRef.current[audioKey];
 
-    const preloadSounds = async () => {
-      const clefKey = String(settings.clef || "Treble").toLowerCase();
-      const referenceNotes =
-        clefKey === "bass"
-          ? bassNotes.map((n) => ({ ...n, __clef: "bass" }))
-          : clefKey === "both"
-            ? [
-                ...trebleNotes.map((n) => ({ ...n, __clef: "treble" })),
-                ...bassNotes.map((n) => ({ ...n, __clef: "bass" })),
-              ]
-            : trebleNotes.map((n) => ({ ...n, __clef: "treble" }));
-
-      const selectedSet =
-        Array.isArray(normalizedSelectedNotes) &&
-        normalizedSelectedNotes.length > 0
-          ? new Set(normalizedSelectedNotes)
-          : null;
-
-      const activeNotes = selectedSet
-        ? referenceNotes.filter((note) => {
-            const tag =
-              note.__clef ||
-              getClefTypeForPitch(note.pitch || note.englishName);
-            const notePitch = note.pitch;
-            const base = naturalBasePitch(notePitch);
-            const allowAccidental =
-              isAccidentalPitch(notePitch) &&
-              ((notePitch.includes("#") && settings.enableSharps) ||
-                (notePitch.includes("b") && settings.enableFlats));
-
-            return clefKey === "both"
-              ? selectedSet.has(`${tag}:${notePitch}`) ||
-                  (allowAccidental && selectedSet.has(`${tag}:${base}`))
-              : selectedSet.has(notePitch) ||
-                  (allowAccidental && selectedSet.has(base));
-          })
-        : referenceNotes;
-
-      const loaders = new Map();
-      activeNotes.forEach((note) => {
-        const clefType =
-          clefKey === "both"
-            ? note.__clef || getClefTypeForPitch(note.pitch || note.englishName)
-            : settings.clef === "Bass"
-              ? "bass"
-              : "treble";
-        const config = getAudioConfigForNote(note, clefType);
-        if (config && !loaders.has(config.key)) {
-          loaders.set(config.key, config.loader);
-        }
-      });
-
-      const loadedSounds = {};
-      for (const [audioKey, importFunc] of loaders.entries()) {
+      const load = (async () => {
         try {
           const soundModule = await importFunc();
-          const audio = new Audio(soundModule.default);
-          audio.volume = 1.0;
-          audio.load();
-          loadedSounds[audioKey] = audio;
+          const response = await fetch(soundModule.default);
+          const data = await response.arrayBuffer();
+
+          // Pick the context only now, after the download: the provider can
+          // close and replace its context while we were fetching (it does on
+          // every StrictMode remount), and decoding on a closed context
+          // never settles.
+          let ctx = audioContextProviderRef?.current;
+          if (!ctx || ctx.state === "closed") ctx = getOrCreateAudioContext();
+          if (!ctx) return;
+
+          // A decode that hangs must not block later retries of this key.
+          noteBuffersRef.current[audioKey] = await Promise.race([
+            ctx.decodeAudioData(data),
+            new Promise((_, reject) =>
+              setTimeout(() => reject(new Error("decode timed out")), 8000)
+            ),
+          ]);
         } catch (error) {
           console.warn(`Failed to preload sound for ${audioKey}:`, error);
+        } finally {
+          delete noteLoadsRef.current[audioKey];
         }
-      }
+      })();
+      noteLoadsRef.current[audioKey] = load;
+      return load;
+    },
+    [audioContextProviderRef, getOrCreateAudioContext]
+  );
 
-      if (!cancelled) {
-        setPreloadedSounds(loadedSounds);
-      }
-    };
+  // Preload piano sounds for instant playback (all in parallel)
+  useEffect(() => {
+    // Trail: include the whole exercise pool, so notes revealed later by
+    // auto-grow already have their sound.
+    const trailNotes = trailNotePoolSet
+      ? ALL_NOTES.filter((note) => trailNotePoolSet.has(note.pitch))
+      : [];
 
-    preloadSounds();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    settings.clef,
-    settings.enableFlats,
-    settings.enableSharps,
-    normalizedSelectedNotes,
-  ]);
+    [...basePool, ...trailNotes].forEach((note) => {
+      const clefType =
+        note.__clef || getClefTypeForPitch(note.pitch || note.englishName);
+      const config = getAudioConfigForNote(note, clefType);
+      if (config) loadNoteBuffer(config.key, config.loader);
+    });
+  }, [basePool, trailNotePoolSet, loadNoteBuffer]);
 
   // Reset game state when component mounts to ensure clean state
   useEffect(() => {
@@ -834,20 +914,25 @@ export function NotesRecognitionGame() {
     // Don't reset settings on mount as it causes issues with GameSettings component
     setGameOver(false);
     isGameEndingRef.current = false;
+    gameOverFiredRef.current = false;
     resetTimer();
     setDetectedNote(null);
   }, [resetProgress, resetTimer]);
 
-  // Handle game over logic
+  // Handle game over logic. One-shot and ref-based: it is reached from the
+  // question-count effect, the time-out effect and a lives-out timeout, and
+  // must end the game exactly once with current values whichever fires first.
   const handleGameOver = useCallback(() => {
-    if (gameOver) return;
+    if (gameOverFiredRef.current) return;
+    gameOverFiredRef.current = true;
     isGameEndingRef.current = true;
 
+    const { correctAnswers, totalQuestions } = progressRef.current;
     const scorePercentage =
-      (progress.correctAnswers / Math.max(1, progress.totalQuestions)) * 100;
+      (correctAnswers / Math.max(1, totalQuestions)) * 100;
 
     // Only consider time running out as a loss condition if in timed mode
-    const timeRanOut = settings.timedMode && timeRemaining <= 0;
+    const timeRanOut = timedModeRef.current && timeRemainingRef.current <= 0;
     const livesLost = livesRef.current <= 0;
     const isLost = scorePercentage < 50 || timeRanOut || livesLost;
 
@@ -856,15 +941,9 @@ export function NotesRecognitionGame() {
     // after the final answer.
     updateProgress({ isFinished: true, isLost, timeRanOut, livesLost });
 
-    // Allow the piano note to play briefly before stopping it for victory/game over sound
-    setTimeout(() => {
-      // Stop any currently playing piano note before playing victory/game over sound
-      if (currentAudioRef.current) {
-        currentAudioRef.current.pause();
-        currentAudioRef.current.currentTime = 0;
-        currentAudioRef.current = null;
-      }
-    }, 200);
+    // Let the last piano note ring briefly, then fade it out for the
+    // victory / game over sound.
+    setTimeout(stopNoteSound, 200);
 
     setTimeout(() => {
       if (isLost) {
@@ -874,45 +953,17 @@ export function NotesRecognitionGame() {
       }
     }, 400);
 
-    pauseGameTimer();
     setGameOver(true);
-    finishGame(isLost, timeRanOut);
+    Promise.resolve(finishGame(isLost, timeRanOut)).catch((error) => {
+      console.error("Failed to save game result:", error);
+    });
   }, [
-    gameOver,
-    progress.correctAnswers,
-    progress.totalQuestions,
-    timeRemaining,
     updateProgress,
-    pauseGameTimer,
     finishGame,
-    settings.timedMode,
     playGameOverSound,
     playVictorySound,
+    stopNoteSound,
   ]);
-
-  // Start the timer
-  const startTimer = useCallback(() => {
-    // Don't start timer if game hasn't started or if already running or if not in timed mode
-    if (!progress.isStarted || timerRef.current || !settings.timedMode) {
-      return;
-    }
-
-    setIsTimerActive(true);
-
-    timerRef.current = setInterval(() => {
-      setTimeRemaining((time) => {
-        if (time <= 1) {
-          clearInterval(timerRef.current);
-          timerRef.current = null;
-          setIsTimerActive(false);
-
-          setTimeout(() => handleGameOver(), 50);
-          return 0;
-        }
-        return time - 1;
-      });
-    }, 1000);
-  }, [progress.isStarted, handleGameOver, settings.timedMode]);
 
   // Helper: returns the next hidden note from the current node's pool.
   // Returns a note object from trebleNotes/bassNotes, or null if nothing left to reveal.
@@ -930,74 +981,17 @@ export function NotesRecognitionGame() {
     );
   }, [settings.clef]);
 
-  // Get random note based on current settings
+  // Next question: the session pool plus auto-grow extras. Reads refs, so the
+  // mic callback chain can never hold a stale copy.
   const getRandomNote = useCallback(() => {
-    const clefKey = String(settings.clef || "Treble").toLowerCase();
-    const notesArray =
-      clefKey === "bass"
-        ? bassNotes.map((n) => ({ ...n, __clef: "bass" }))
-        : clefKey === "both"
-          ? [
-              ...trebleNotes.map((n) => ({ ...n, __clef: "treble" })),
-              ...bassNotes.map((n) => ({ ...n, __clef: "bass" })),
-            ]
-          : trebleNotes.map((n) => ({ ...n, __clef: "treble" }));
-
-    const selectedSet =
-      Array.isArray(normalizedSelectedNotes) &&
-      normalizedSelectedNotes.length > 0
-        ? new Set(normalizedSelectedNotes)
-        : null;
-
-    const baseFiltered = selectedSet
-      ? notesArray.filter((note) => {
-          const tag =
-            note.__clef || getClefTypeForPitch(note.pitch || note.englishName);
-          const notePitch = note.pitch;
-          const base = naturalBasePitch(notePitch);
-          const allowAccidental =
-            isAccidentalPitch(notePitch) &&
-            ((notePitch.includes("#") && settings.enableSharps) ||
-              (notePitch.includes("b") && settings.enableFlats));
-          // Trail guard: accidentals must be in the exercise's notePool
-          const trailAllowed =
-            !trailNotePoolSet ||
-            !isAccidentalPitch(notePitch) ||
-            trailNotePoolSet.has(notePitch);
-
-          return (
-            trailAllowed &&
-            (clefKey === "both"
-              ? selectedSet.has(`${tag}:${notePitch}`) ||
-                (allowAccidental && selectedSet.has(`${tag}:${base}`))
-              : selectedSet.has(notePitch) ||
-                (allowAccidental && selectedSet.has(base)))
-          );
-        })
-      : notesArray;
-
-    // Include session extra notes (auto-grow) — read from ref to avoid stale closure in mic chain
-    const filteredNotes = [...baseFiltered];
-    const extras = sessionExtraNotesRef.current;
-    if (extras.length > 0) {
-      for (const extraNote of extras) {
-        if (!filteredNotes.some((n) => n.note === extraNote.note)) {
-          filteredNotes.push({
-            ...extraNote,
-            __clef: extraNote.__clef || clefKey,
-          });
-        }
-      }
-    }
-
-    return filteredNotes[Math.floor(Math.random() * filteredNotes.length)];
-  }, [
-    normalizedSelectedNotes,
-    settings.clef,
-    settings.enableFlats,
-    settings.enableSharps,
-    trailNotePoolSet,
-  ]);
+    const pool = mergeExtraNotes(
+      basePoolRef.current,
+      sessionExtraNotesRef.current,
+      basePoolRef.current[0]?.__clef || "treble"
+    );
+    // Avoids an immediate repeat when the pool is big enough (see pickNextNote).
+    return pickNextNote(pool, currentNoteRef.current);
+  }, []);
 
   // Handle game settings from the GameSettings component
   const handleGameSettings = (newSettings) => {
@@ -1072,14 +1066,18 @@ export function NotesRecognitionGame() {
     resetProgress();
     setGameOver(false);
     isGameEndingRef.current = false;
+    gameOverFiredRef.current = false;
+    setIsPaused(false);
     setAnswerFeedback({
       selectedNote: null,
       correctNote: null,
       isCorrect: null,
     });
-    setWaitingForRelease(false);
-    setPendingNextNote(null);
+    clearMicAdvance();
+    answerLockedRef.current = false;
     setDetectedNote(null);
+    setMicHint(null);
+    lastScoredRef.current = { pitch: null, level: 0, time: 0 };
 
     // Reset engagement state
     comboRef.current = 0;
@@ -1100,55 +1098,29 @@ export function NotesRecognitionGame() {
     setShowNewNoteBanner(false);
 
     const timeLimit = updatedSettings.timeLimit || 45;
-    pauseGameTimer();
     resetTimer(timeLimit);
 
-    // Generate first note using the passed gameSettings instead of global settings
-    const clefKey = String(gameSettings.clef || "Treble").toLowerCase();
-    const notesArray =
-      clefKey === "bass"
-        ? bassNotes.map((n) => ({ ...n, __clef: "bass" }))
-        : clefKey === "both"
-          ? [
-              ...trebleNotes.map((n) => ({ ...n, __clef: "treble" })),
-              ...bassNotes.map((n) => ({ ...n, __clef: "bass" })),
-            ]
-          : trebleNotes.map((n) => ({ ...n, __clef: "treble" }));
+    // Generate first note using the passed gameSettings instead of global
+    // settings (state updates above have not been applied yet).
+    const sessionExactPitches =
+      Array.isArray(gameSettings.exactPitches) &&
+      gameSettings.exactPitches.length > 0
+        ? gameSettings.exactPitches
+        : null;
+    setExactPitches(sessionExactPitches);
 
-    const filteredNotes =
-      resolvedSelectedNotes.length > 0
-        ? (() => {
-            const selectedSet = new Set(resolvedSelectedNotes);
-            return notesArray.filter((note) => {
-              if (clefKey === "both") {
-                const tag = note.__clef || "treble";
-                const notePitch = note.pitch;
-                const base = naturalBasePitch(notePitch);
-                const allowAccidental =
-                  isAccidentalPitch(notePitch) &&
-                  ((notePitch.includes("#") && updatedSettings.enableSharps) ||
-                    (notePitch.includes("b") && updatedSettings.enableFlats));
-                return (
-                  selectedSet.has(`${tag}:${notePitch}`) ||
-                  (allowAccidental && selectedSet.has(`${tag}:${base}`))
-                );
-              }
-              const notePitch = note.pitch;
-              const base = naturalBasePitch(notePitch);
-              const allowAccidental =
-                isAccidentalPitch(notePitch) &&
-                ((notePitch.includes("#") && updatedSettings.enableSharps) ||
-                  (notePitch.includes("b") && updatedSettings.enableFlats));
-              return (
-                selectedSet.has(notePitch) ||
-                (allowAccidental && selectedSet.has(base))
-              );
-            });
-          })()
-        : notesArray;
-
-    const firstNote =
-      filteredNotes[Math.floor(Math.random() * filteredNotes.length)];
+    const firstNote = pickNextNote(
+      buildQuestionPool({
+        clef: gameSettings.clef,
+        trebleNotes,
+        bassNotes,
+        selectedNotes: resolvedSelectedNotes,
+        enableSharps: updatedSettings.enableSharps,
+        enableFlats: updatedSettings.enableFlats,
+        exactPitches: sessionExactPitches,
+      }),
+      null
+    );
     if (!firstNote) {
       console.error("Failed to get initial note");
       return;
@@ -1162,26 +1134,11 @@ export function NotesRecognitionGame() {
       score: 0,
     });
 
-    // Clear any previous timer first
-    if (timerRef.current) {
-      clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-
-    // Reset timer regardless of mode
-    setTimeRemaining(timeLimit);
-    setIsTimerActive(false);
-
-    // Only start timer if in timed mode
-    if (updatedSettings.timedMode) {
-      setTimeout(() => {
-        startTimer();
-      }, 300);
-    }
+    // The countdown itself is driven by the timer effect below.
   };
 
   // IOS-02: Handle user-gesture tap-to-start for trail auto-start when AudioContext was suspended
-  const handleGestureStart = useCallback(async () => {
+  const handleGestureStart = async () => {
     const ctx = audioContextProviderRef?.current;
     if (ctx) {
       // resume() synchronously before any await — IOS-02 requirement
@@ -1191,38 +1148,11 @@ export function NotesRecognitionGame() {
     setNeedsGestureToStart(false);
     hasAutoStartedRef.current = true;
 
-    // Build initial pool same as main auto-start path
-    const { initialNotes, hiddenNotes } = buildInitialTrailPool(nodeId);
-    hiddenNodeNotesRef.current = hiddenNotes;
-
-    const trailSettings = {
-      clef: nodeConfig?.clef || "treble",
-      selectedNotes:
-        initialNotes.length > 0 ? initialNotes : nodeConfig?.notePool || [],
-      timedMode:
-        nodeConfig?.timeLimit !== null && nodeConfig?.timeLimit !== undefined,
-      timeLimit: nodeConfig?.timeLimit || 45,
-      enableSharps: trailEnableSharps,
-      enableFlats: trailEnableFlats,
-    };
+    const trailSettings = prepareTrailSession();
     updateSettings(trailSettings);
     updateProgress({ showSettingsModal: false });
     setTimeout(() => startGame(trailSettings), 50);
-  }, [
-    audioContextProviderRef,
-    nodeConfig,
-    updateSettings,
-    updateProgress,
-    startGame,
-  ]);
-
-  // IOS-01/03: Freeze game timer when AudioContext is interrupted
-  useEffect(() => {
-    if (isInterrupted && progress.isStarted && !progress.isFinished) {
-      pauseGameTimer();
-    }
-    // Note: we don't auto-resume since the user must tap the overlay to resume
-  }, [isInterrupted]); // eslint-disable-line react-hooks/exhaustive-deps
+  };
 
   const formatNoteLabel = useCallback(
     (noteObj) => {
@@ -1245,48 +1175,7 @@ export function NotesRecognitionGame() {
   );
 
   const availableNotes = useMemo(() => {
-    const clefKey = String(settings.clef || "Treble").toLowerCase();
-    const allNotes =
-      clefKey === "bass"
-        ? bassNotes.map((n) => ({ ...n, __clef: "bass" }))
-        : clefKey === "both"
-          ? [
-              ...trebleNotes.map((n) => ({ ...n, __clef: "treble" })),
-              ...bassNotes.map((n) => ({ ...n, __clef: "bass" })),
-            ]
-          : trebleNotes.map((n) => ({ ...n, __clef: "treble" }));
-
-    const filteredNotes =
-      normalizedSelectedNotes.length > 0
-        ? (() => {
-            const selectedSet = new Set(normalizedSelectedNotes);
-            return allNotes.filter((note) => {
-              const tag =
-                note.__clef ||
-                getClefTypeForPitch(note.pitch || note.englishName);
-              const notePitch = note.pitch;
-              const base = naturalBasePitch(notePitch);
-              const allowAccidental =
-                isAccidentalPitch(notePitch) &&
-                ((notePitch.includes("#") && settings.enableSharps) ||
-                  (notePitch.includes("b") && settings.enableFlats));
-              // Trail guard: accidentals must be in the exercise's notePool
-              const trailAllowed =
-                !trailNotePoolSet ||
-                !isAccidentalPitch(notePitch) ||
-                trailNotePoolSet.has(notePitch);
-
-              return (
-                trailAllowed &&
-                (clefKey === "both"
-                  ? selectedSet.has(`${tag}:${notePitch}`) ||
-                    (allowAccidental && selectedSet.has(`${tag}:${base}`))
-                  : selectedSet.has(notePitch) ||
-                    (allowAccidental && selectedSet.has(base)))
-              );
-            });
-          })()
-        : allNotes;
+    const filteredNotes = basePool;
 
     const uniqueNotes = [];
     const seenNotes = new Set();
@@ -1304,14 +1193,7 @@ export function NotesRecognitionGame() {
     }
 
     return uniqueNotes;
-  }, [
-    settings.clef,
-    settings.enableFlats,
-    settings.enableSharps,
-    normalizedSelectedNotes,
-    sessionExtraNotes,
-    trailNotePoolSet,
-  ]);
+  }, [basePool, sessionExtraNotes]);
 
   const { orderedNaturals, orderedAccidentals } = useMemo(() => {
     const naturals = [];
@@ -1566,67 +1448,115 @@ export function NotesRecognitionGame() {
   // Function to play sounds based on answer correctness
   const playSound = useCallback(
     (isCorrect, noteObj) => {
-      const noteLabel = noteObj?.note || noteObj?.englishName || "Unknown";
-
       // Don't play audio during pitch detection to avoid conflicts
       if (isListeningRef.current) {
         return;
       }
 
       if (isCorrect && noteObj) {
+        const clefKey = String(settings.clef || "Treble").toLowerCase();
         const clefType =
-          String(settings.clef || "Treble").toLowerCase() === "both"
+          clefKey === "both"
             ? noteObj.__clef ||
               getClefTypeForPitch(noteObj.pitch || noteObj.englishName)
-            : settings.clef === "Bass"
+            : clefKey === "bass"
               ? "bass"
               : "treble";
         const audioConfig = getAudioConfigForNote(noteObj, clefType);
-        const audioKey = audioConfig?.key;
-        const audio = audioKey ? preloadedSounds[audioKey] : null;
+        const buffer = audioConfig
+          ? noteBuffersRef.current[audioConfig.key]
+          : null;
+        const ctx = audioContextProviderRef?.current;
 
-        // Stop any currently playing piano note
-        if (currentAudioRef.current) {
-          currentAudioRef.current.pause();
-          currentAudioRef.current.currentTime = 0;
+        stopNoteSound();
+
+        if (buffer && ctx && ctx.state !== "closed") {
+          try {
+            // The tap that answered is a user gesture — safe to resume here.
+            if (ctx.state !== "running") ctx.resume().catch(() => {});
+            const source = ctx.createBufferSource();
+            const gain = ctx.createGain();
+            source.buffer = buffer;
+            source.connect(gain);
+            gain.connect(ctx.destination);
+            source.start();
+            noteVoiceRef.current = { source, gain };
+            return;
+          } catch (err) {
+            console.warn("Note playback failed:", err);
+          }
         }
 
-        if (audio) {
-          audio.currentTime = 0;
-          currentAudioRef.current = audio;
-          audio.play().catch((err) => console.warn("Audio play failed:", err));
-        } else {
-          console.warn(
-            "Preloaded sound not available for:",
-            noteLabel,
-            "| key:",
-            audioKey
-          );
-          playCorrectSound();
-        }
+        // Sample not decoded yet: play the generic sound now, and make sure
+        // the sample is ready for next time.
+        if (audioConfig) loadNoteBuffer(audioConfig.key, audioConfig.loader);
+        playCorrectSound();
       } else {
-        if (currentAudioRef.current) {
-          currentAudioRef.current.pause();
-          currentAudioRef.current.currentTime = 0;
-          currentAudioRef.current = null;
-        }
+        stopNoteSound();
         playWrongSound();
       }
     },
-    [preloadedSounds, playCorrectSound, playWrongSound, settings.clef]
+    [
+      playCorrectSound,
+      playWrongSound,
+      settings.clef,
+      audioContextProviderRef,
+      stopNoteSound,
+      loadNoteBuffer,
+    ]
   );
+
+  // Show the next question and unlock answering.
+  const showNextNote = useCallback(
+    (nextNote) => {
+      answerLockedRef.current = false;
+      setAnswerFeedback({
+        selectedNote: null,
+        correctNote: null,
+        isCorrect: null,
+      });
+      setMicHint(null);
+      setQuestionSerial((serial) => serial + 1);
+      updateProgress({ currentNote: nextNote });
+    },
+    [updateProgress]
+  );
+
+  // Listen mode: move on once the played note has been released (or timed out).
+  const advanceFromMic = useCallback(() => {
+    if (micAdvanceTimerRef.current) {
+      clearTimeout(micAdvanceTimerRef.current);
+      micAdvanceTimerRef.current = null;
+    }
+    if (!waitingForReleaseRef.current) return;
+    waitingForReleaseRef.current = false;
+    const nextNote = pendingNextNoteRef.current;
+    pendingNextNoteRef.current = null;
+    if (isGameEndingRef.current || !nextNote) return;
+    showNextNote(nextNote);
+  }, [showNextNote]);
 
   // Handle answer selection
   const handleAnswerSelect = useCallback(
-    (selectedAnswer) => {
+    (selectedAnswer, { viaMic = false, forceWrong = false } = {}) => {
       // Read from refs to avoid stale closure through mic callback chain
       const curNote = currentNoteRef.current;
       const curTotalQuestions = totalQuestionsRef.current;
 
-      if (!curNote || isGameEndingRef.current) return;
+      // answerLockedRef: one answer per question, even for two taps that land
+      // before React has re-rendered the buttons as disabled.
+      if (
+        !curNote ||
+        isGameEndingRef.current ||
+        answerLockedRef.current ||
+        inputBlockedRef.current
+      ) {
+        return;
+      }
+      answerLockedRef.current = true;
 
-      const isCorrect = selectedAnswer === curNote.note;
-      const questionLimit = settings.timedMode ? 10 : 20;
+      const isCorrect = !forceWrong && selectedAnswer === curNote.note;
+      const questionLimit = timedModeRef.current ? 10 : 20;
       // `curTotalQuestions` here is the count *before* this answer; `handleAnswer` increments it.
       const willEndGame = curTotalQuestions + 1 >= questionLimit;
 
@@ -1693,8 +1623,7 @@ export function NotesRecognitionGame() {
           // Adaptive timing: reveal after 1 correct when only 1 note visible (avoids boring repetition),
           // otherwise use standard GROW_INTERVAL
           const visiblePoolSize =
-            (normalizedSelectedNotes?.length || 0) +
-            sessionExtraNotesRef.current.length;
+            basePoolRef.current.length + sessionExtraNotesRef.current.length;
           const shouldReveal =
             visiblePoolSize <= 1 || comboRef.current % GROW_INTERVAL === 0;
 
@@ -1737,7 +1666,8 @@ export function NotesRecognitionGame() {
 
       // Call handleAnswer with scoreOverride for multiplied+speed score
       handleAnswer(
-        selectedAnswer,
+        // useGameProgress scores by equality, so a forced-wrong answer must differ
+        isCorrect || selectedAnswer !== curNote.note ? selectedAnswer : null,
         curNote.note,
         isCorrect ? earnedScore : undefined
       );
@@ -1762,13 +1692,18 @@ export function NotesRecognitionGame() {
       // Game completion check is now handled by useEffect below
       // This ensures state updates are complete before checking
 
-      // In Listen mode, wait for note release before advancing
-      if (isListeningRef.current) {
+      // A note played on the piano keeps ringing: wait for it to stop before
+      // the next question, so its tail can't be scored against that question.
+      if (viaMic && isListeningRef.current) {
         // If this was the last question, don't queue another note.
         if (!willEndGame) {
-          const nextNote = getRandomNote();
-          setPendingNextNote(nextNote);
-          setWaitingForRelease(true);
+          pendingNextNoteRef.current = getRandomNote();
+          waitingForReleaseRef.current = true;
+          micScoredAtRef.current = performance.now();
+          micAdvanceTimerRef.current = setTimeout(
+            advanceFromMic,
+            MIC_RELEASE_FALLBACK_MS
+          );
         }
       } else {
         // Normal mode: if this was the last question, do NOT advance to another note.
@@ -1776,16 +1711,7 @@ export function NotesRecognitionGame() {
           setTimeout(() => {
             // Avoid updating UI after the game has ended.
             if (isGameEndingRef.current) return;
-
-            setAnswerFeedback({
-              selectedNote: null,
-              correctNote: null,
-              isCorrect: null,
-            });
-
-            updateProgress({
-              currentNote: getRandomNote(),
-            });
+            showNextNote(getRandomNote());
           }, 800); // 800ms delay to show the feedback
         }
       }
@@ -1798,8 +1724,8 @@ export function NotesRecognitionGame() {
       playFireSound,
       getNextHiddenNote,
       nodeId,
-      settings.timedMode,
-      updateProgress,
+      showNextNote,
+      advanceFromMic,
     ]
   );
 
@@ -1821,6 +1747,8 @@ export function NotesRecognitionGame() {
     progress.currentNote?.pitch,
     progress.currentNote?.englishName,
     progress.currentNote?.note,
+    // also flash when the same note is asked again
+    questionSerial,
   ]);
 
   // Reset question start time whenever a new note appears (for speed bonus measurement)
@@ -1828,7 +1756,7 @@ export function NotesRecognitionGame() {
     if (progress.currentNote && progress.isStarted) {
       questionStartTimeRef.current = performance.now();
     }
-  }, [progress.currentNote, progress.isStarted]);
+  }, [progress.currentNote, progress.isStarted, questionSerial]);
 
   useEffect(() => {
     if (!variantModal) return;
@@ -1878,25 +1806,35 @@ export function NotesRecognitionGame() {
     handleGameOver,
   ]);
 
-  // Handle pause game
+  // While any of these is up the game is frozen: no countdown, no answers.
+  const inputBlocked =
+    isPaused ||
+    isInterrupted ||
+    needsGestureToStart ||
+    !!progress.showSettingsModal;
+  inputBlockedRef.current = inputBlocked;
+
+  // Free play pauses into the settings modal (change notes / restart). Trail
+  // and daily-challenge sessions have a fixed note pool, so they get a plain
+  // pause overlay instead.
+  const hasFixedSettings = !!nodeConfig || challengeMode;
   const handlePauseGame = () => {
-    pauseGameTimer();
-    updateProgress({ showSettingsModal: true });
+    if (hasFixedSettings) {
+      setIsPaused(true);
+    } else {
+      updateProgress({ showSettingsModal: true });
+    }
   };
 
   // Handle resume game from settings modal
   const handleResumeGame = () => {
     updateProgress({ showSettingsModal: false });
-
-    setTimeout(() => {
-      // Only restart timer if in timed mode and there's time remaining
-      if (settings.timedMode && timeRemaining > 0) {
-        startTimer();
-      } else if (timeRemaining === 0) {
-        handleGameOver();
-      }
-    }, 100);
   };
+
+  // Don't count pause time against the speed bonus.
+  useEffect(() => {
+    if (!inputBlocked) questionStartTimeRef.current = performance.now();
+  }, [inputBlocked]);
 
   // Handle restart game from settings modal
   const handleRestartGame = (newSettings) => {
@@ -1936,29 +1874,24 @@ export function NotesRecognitionGame() {
     }, 100);
   };
 
-  // Clean up timer on unmount
+  // Countdown (timed mode). A single interval that exists only while the game
+  // is actually running, so pause / settings / iOS interruption really stop it.
+  const timerRunning =
+    progress.isStarted &&
+    !gameOver &&
+    !!settings.timedMode &&
+    !inputBlocked &&
+    timeRemaining > 0;
   useEffect(() => {
-    return () => {
-      if (timerRef.current) {
-        clearInterval(timerRef.current);
-        timerRef.current = null;
-      }
-    };
-  }, []);
+    if (!timerRunning) return undefined;
+    const id = setInterval(() => {
+      setTimeRemaining((time) => Math.max(0, time - 1));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [timerRunning]);
 
-  // Effect to handle timer behavior
+  // End game when time runs out, but only if in timed mode
   useEffect(() => {
-    // Start timer when game starts, but only if in timed mode
-    if (
-      progress.isStarted &&
-      !gameOver &&
-      !isTimerActive &&
-      settings.timedMode
-    ) {
-      startTimer();
-    }
-
-    // End game when time runs out, but only if in timed mode
     if (
       progress.isStarted &&
       !gameOver &&
@@ -1970,56 +1903,123 @@ export function NotesRecognitionGame() {
   }, [
     progress.isStarted,
     gameOver,
-    isTimerActive,
     timeRemaining,
-    startTimer,
     handleGameOver,
     settings.timedMode,
   ]);
 
-  const micTiming = useMemo(() => {
-    // NotesRecognitionGame may not have BPM settings — use a moderate default
-    const bpm = settings?.tempo || settings?.bpm || 90;
-    return calcMicTimingFromBpm(bpm, "q"); // Quarter note default for recognition
-  }, [settings?.tempo, settings?.bpm]);
+  // Latest answer buttons, for the mic callback
+  const availableNotesRef = useRef(availableNotes);
+  availableNotesRef.current = availableNotes;
 
   // Callback for useMicNoteInput: handle incoming note events from shared audio pipeline.
-  // Reads currentNote from ref to avoid stale closure — the callback chain through
-  // useMicNoteInput → usePitchDetection → rAF loop can lag behind React re-renders.
+  // Reads game state from refs — it is called from the mic detect loop, not from a render.
   const handleMicNoteEvent = useCallback(
     (event) => {
-      if (event.type !== "noteOn") return;
+      // Don't score once the game is ending, or while it is paused.
+      if (isGameEndingRef.current || inputBlockedRef.current) return;
 
       const now = performance.now();
-      const last = lastScoredRef.current;
-      const minScoreInterval = micTiming.minInterOnMs || 80;
-      if (
-        last.pitch === event.pitch &&
-        now - last.time < minScoreInterval * 2
-      ) {
-        return; // Block double-scoring same pitch
+
+      if (event.type === "noteOff") {
+        // The answered note was released → next question, but keep the
+        // feedback on screen long enough to be read.
+        if (waitingForReleaseRef.current) {
+          const wait = Math.max(
+            0,
+            MIC_FEEDBACK_MIN_MS - (now - micScoredAtRef.current)
+          );
+          if (micAdvanceTimerRef.current) {
+            clearTimeout(micAdvanceTimerRef.current);
+          }
+          micAdvanceTimerRef.current = setTimeout(advanceFromMic, wait);
+        }
+        return;
       }
-      lastScoredRef.current = { pitch: event.pitch, time: now };
+      if (event.type !== "noteOn") return;
 
-      const note = event.pitch;
-      setDetectedNote(note);
-
-      // Game-specific logic: if waiting for note release, ignore new note events
+      // Still showing feedback for the previous answer
       if (waitingForReleaseRef.current) return;
 
-      // Read from ref for latest value (avoids stale closure)
       const cur = currentNoteRef.current;
+      const note = event.pitch;
+      if (!note || !cur) return;
 
-      // Check if detected note matches current question
-      // event.pitch is English format ("C4"), match against .pitch or .englishName
-      if (note && cur && (note === cur.pitch || note === cur.englishName)) {
-        handleAnswerSelect(cur.note);
-      } else if (note && cur) {
-        handleAnswerSelect(note); // Wrong note — triggers life deduction, combo reset, etc.
+      // Nobody reads and plays a new note this fast: it is the previous one.
+      if (
+        now - (questionStartTimeRef.current ?? 0) <
+        MIC_NEW_QUESTION_GUARD_MS
+      ) {
+        return;
+      }
+
+      const last = lastScoredRef.current;
+      const { minInterOnMs } = MIC_INPUT_PRESETS.notesRecognition;
+      if (last.pitch === note && now - last.time < minInterOnMs * 2) {
+        return; // Block double-scoring same pitch
+      }
+      // The tail of the note that was just scored, re-detected after a dip
+      if (
+        isDecayEcho(
+          { pitch: note, audioLevel: event.audioLevel, time: now },
+          last
+        )
+      ) {
+        return;
+      }
+
+      // Show the child what was heard, in their language
+      const heard = findNoteForPitch(
+        note,
+        availableNotesRef.current,
+        ALL_NOTES
+      );
+      setDetectedNote(heard ? formatNoteLabel(heard) : note);
+
+      const result = classifyMicNote(note, cur.pitch || cur.englishName);
+
+      // Right note, wrong octave: no heart lost, question stays, show a hint.
+      if (result === "octaveHigher" || result === "octaveLower") {
+        setMicHint({ type: result, key: now });
+        return;
+      }
+
+      lastScoredRef.current = {
+        pitch: note,
+        level: event.audioLevel || 0,
+        time: now,
+      };
+      setMicHint(null);
+
+      if (result === "correct") {
+        handleAnswerSelect(cur.note, { viaMic: true });
+      } else {
+        // Wrong note — triggers life deduction, combo reset, etc.
+        handleAnswerSelect(heard?.note ?? note, {
+          viaMic: true,
+          forceWrong: true,
+        });
       }
     },
-    [handleAnswerSelect, micTiming]
+    [handleAnswerSelect, advanceFromMic, formatNoteLabel]
   );
+
+  // Voice rejection: a wrong note costs a life, so require it to hold a steady
+  // pitch longer than the correct note does. Speech/mumbling rarely holds a
+  // pitch that long; a struck piano key always does. Reads the ref (stable cb).
+  const getMicMinStableMs = useCallback((note) => {
+    const cur = currentNoteRef.current;
+    const { correctMinStableMs, wrongMinStableMs } =
+      MIC_INPUT_PRESETS.notesRecognition;
+    return cur &&
+      classifyMicNote(note, cur.pitch || cur.englishName) === "correct"
+      ? correctMinStableMs
+      : wrongMinStableMs;
+  }, []);
+
+  // Dev-only mic debug overlay toggle (same flag as SightReading):
+  // Toggle: ?debug-mic=1 in the URL (or localStorage "debug-mic" = "1").
+  const showMicDebug = useMemo(() => isMicDebugEnabled(), []);
 
   // useMicNoteInput: shared audio pipeline with manual control (isActive: false)
   const {
@@ -2027,18 +2027,19 @@ export function NotesRecognitionGame() {
     startListening: startMicListening,
     stopListening: stopMicListening,
     subscribe: micSubscribe,
+    getDebug: getMicDebug,
   } = useMicNoteInput({
     isActive: false, // Manual control via startAudioInput / stopAudioInput
     onNoteEvent: handleMicNoteEvent,
-    ...micTiming,
+    // The notesRecognition preset: tuned RMS gate so ambient/room noise can't
+    // be scored as a wrong answer (a false hit here costs a life), drift gate
+    // to reject gliding pitch (speech/humming), and onset timings.
+    ...MIC_INPUT_PRESETS.notesRecognition,
+    getMinStableMs: getMicMinStableMs,
     // NOTE: analyserNode/sampleRate NOT passed here at render time.
     // They are null until requestMic() completes. Pass at call time instead (ARCH-04 race fix).
   });
   isListeningRef.current = isListening;
-
-  // Throttled, isolated audio-level subscription (PERF-1): drives the release
-  // detector + volume meter below without re-rendering this component at 60Hz.
-  const { level: audioLevel } = useMicSignal(micSubscribe);
 
   // Start audio input — requests mic from shared provider, then starts detection
   const startAudioInput = useCallback(async () => {
@@ -2051,8 +2052,11 @@ export function NotesRecognitionGame() {
         analyserNode: analyser,
         sampleRate: ctx.sampleRate,
       });
+      setMicError(false);
     } catch (error) {
       console.error("Error accessing microphone:", error);
+      // Tell the child (answer buttons keep working without the mic)
+      setMicError(true);
     }
   }, [requestMic, startMicListening, audioContextProviderRef]);
 
@@ -2060,15 +2064,21 @@ export function NotesRecognitionGame() {
   const stopAudioInput = useCallback(() => {
     stopMicListening();
     releaseMic();
-    setWaitingForRelease(false);
-    setPendingNextNote(null);
+    // Mic turned off mid-feedback: no release will ever arrive, move on now
+    // (otherwise the answer buttons would stay locked).
+    advanceFromMic();
     setDetectedNote(null);
-  }, [stopMicListening, releaseMic]);
+    setMicHint(null);
+  }, [stopMicListening, releaseMic, advanceFromMic]);
 
   // Stop mic when navigating to a new trail node
+  // (via a ref: this must run when the node changes, never just because the
+  // callback's identity did — that would silently switch the mic off mid-game)
+  const stopAudioInputRef = useRef(stopAudioInput);
+  stopAudioInputRef.current = stopAudioInput;
   useEffect(() => {
-    stopAudioInput();
-  }, [nodeId, stopAudioInput]);
+    stopAudioInputRef.current();
+  }, [nodeId]);
 
   // Toggle audio input (Listen mode button)
   const toggleAudioInput = useCallback(() => {
@@ -2079,20 +2089,12 @@ export function NotesRecognitionGame() {
     }
   }, [isListening, stopAudioInput, startAudioInput]);
 
-  // Effect: watch audioLevel to detect note release after a correct answer
-  // This replaces the rAF-loop level check from the old inline detectLoop
+  // Mic error message hides itself
   useEffect(() => {
-    if (waitingForRelease && audioLevel * 100 < RELEASE_THRESHOLD) {
-      setWaitingForRelease(false);
-      setAnswerFeedback({
-        selectedNote: null,
-        correctNote: null,
-        isCorrect: null,
-      });
-      updateProgress({ currentNote: pendingNextNote });
-      setPendingNextNote(null);
-    }
-  }, [waitingForRelease, audioLevel, pendingNextNote, updateProgress]);
+    if (!micError) return undefined;
+    const id = setTimeout(() => setMicError(false), 7000);
+    return () => clearTimeout(id);
+  }, [micError]);
 
   // Stop audio input when game finishes
   useEffect(() => {
@@ -2101,33 +2103,13 @@ export function NotesRecognitionGame() {
     }
   }, [progress.isFinished, stopAudioInput]);
 
-  // Cleanup: stop audio when component unmounts
+  // Cleanup: stop audio and pending timers when component unmounts
   useEffect(() => {
     return () => {
-      if (currentAudioRef.current) {
-        currentAudioRef.current.pause();
-        currentAudioRef.current = null;
-      }
+      stopNoteSound();
+      if (micAdvanceTimerRef.current) clearTimeout(micAdvanceTimerRef.current);
     };
-  }, []);
-
-  // Fallback timeout: force next question if note release is never detected
-  useEffect(() => {
-    if (waitingForRelease && pendingNextNote) {
-      const fallbackTimer = setTimeout(() => {
-        setWaitingForRelease(false);
-        setAnswerFeedback({
-          selectedNote: null,
-          correctNote: null,
-          isCorrect: null,
-        });
-        updateProgress({ currentNote: pendingNextNote });
-        setPendingNextNote(null);
-      }, 5000); // 5 second fallback
-
-      return () => clearTimeout(fallbackTimer);
-    }
-  }, [waitingForRelease, pendingNextNote, updateProgress]);
+  }, [stopNoteSound]);
 
   // Show loading screen during navigation
   if (isNavigating) {
@@ -2152,6 +2134,13 @@ export function NotesRecognitionGame() {
       }}
     >
       {shouldShowPrompt && <RotatePromptOverlay onDismiss={dismissPrompt} />}
+      {showMicDebug && (
+        <MicDebugPanel
+          subscribe={micSubscribe}
+          getDebug={getMicDebug}
+          isListening={isListening}
+        />
+      )}
       {/* Stage background accents */}
       <div className="pointer-events-none absolute inset-0">
         <div className="absolute -left-24 -top-24 h-72 w-72 rounded-full bg-indigo-500/15 blur-3xl" />
@@ -2224,19 +2213,13 @@ export function NotesRecognitionGame() {
             livesLost={progress.livesLost}
             correctAnswers={progress.correctAnswers}
             nodeId={nodeId}
-            onReset={() => {
-              resetProgress();
-              resetSettings();
-            }}
+            onReset={handlePlayAgain}
           />
         ) : (
           <VictoryScreen
             score={progress.score}
             totalPossibleScore={progress.totalQuestions * BASE_XP}
-            onReset={() => {
-              resetProgress();
-              resetSettings();
-            }}
+            onReset={handlePlayAgain}
             onExit={() => navigate(challengeMode ? "/" : "/notes-master-mode")}
             nodeId={nodeId}
             exerciseIndex={trailExerciseIndex}
@@ -2253,7 +2236,8 @@ export function NotesRecognitionGame() {
           {/* HUD */}
           <div className="relative mx-auto w-full max-w-5xl px-3 pt-2 sm:px-6 sm:pt-3 landscape:pt-1">
             <StageCard className="px-3 py-2 sm:px-4 sm:py-2 landscape:py-1">
-              <div className="flex items-center justify-between gap-2">
+              {/* Wraps on narrow portrait screens, so no control is pushed off-screen */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 {!progress.isFinished ? (
                   <BackButton
                     to={
@@ -2304,11 +2288,51 @@ export function NotesRecognitionGame() {
                     {/* Lives hearts */}
                     <LivesDisplay lives={lives} totalLives={INITIAL_LIVES} />
 
+                    {/* Listen (mic) toggle. In the top bar so it never floats
+                        over the answer buttons. Label shows from sm up. */}
+                    {SHOW_LISTEN_BUTTON && (
+                      <button
+                        type="button"
+                        onClick={toggleAudioInput}
+                        aria-pressed={isListening}
+                        aria-label={
+                          isListening
+                            ? t("games.actions.stopListening")
+                            : t("games.actions.listen")
+                        }
+                        className={`flex min-h-[40px] min-w-[40px] touch-manipulation items-center justify-center gap-2 rounded-full border px-2.5 py-2 text-xs font-semibold text-white shadow-[0_2px_12px_rgba(0,0,0,0.08)] backdrop-blur-md transition-all duration-200 active:scale-[0.98] motion-reduce:transition-none sm:px-3 sm:text-sm ${
+                          isListening
+                            ? "border-green-300/60 bg-green-500/30 hover:bg-green-500/40"
+                            : "border-white/20 bg-white/10 hover:bg-white/20"
+                        }`}
+                      >
+                        {isListening ? (
+                          <FaMicrophoneSlash
+                            className="h-4 w-4 flex-shrink-0"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <FaMicrophone
+                            className="h-4 w-4 flex-shrink-0"
+                            aria-hidden="true"
+                          />
+                        )}
+                        {/* Label only when off and there is room. When on, the
+                            icon + green tint say it — a "Stop" label next to
+                            the Pause button reads as the same button. */}
+                        {!isListening && (
+                          <span className="hidden lg:inline">
+                            {t("games.actions.listen")}
+                          </span>
+                        )}
+                      </button>
+                    )}
+
                     <button
                       onClick={handlePauseGame}
                       className="touch-manipulation rounded-full border border-white/20 bg-white/10 px-3 py-2 text-xs font-semibold text-white shadow-[0_2px_12px_rgba(0,0,0,0.08)] backdrop-blur-md transition-all duration-200 hover:bg-white/20 active:scale-[0.98] motion-reduce:transition-none sm:text-sm"
                     >
-                      {settings.timedMode
+                      {settings.timedMode || hasFixedSettings
                         ? t("games.actions.pause")
                         : t("pages.settings.title")}
                     </button>
@@ -2351,37 +2375,31 @@ export function NotesRecognitionGame() {
             {/* Tier-up popup — splash in center then shrink to score pill */}
             <TierUpPopup multiplier={tierUpMultiplier} target={tierUpTarget} />
 
-            {/* Audio Input Status */}
-            {isListening && (
-              <div className="mx-auto mb-4 w-full max-w-3xl px-6">
-                <div className="rounded-lg border border-white/20 bg-white/10 p-3 backdrop-blur-md">
-                  <div className="mb-2 text-center text-sm text-white/80">
-                    🎤 מאזין לנגינה
-                  </div>
-
-                  {/* Audio Level Meter */}
-                  <div className="mb-2 h-2 w-full rounded-full bg-gray-700">
-                    <div
-                      className="h-2 rounded-full bg-green-500 transition-all duration-100"
-                      style={{
-                        width: `${Math.min(audioLevel * 1000, 100)}%`,
-                      }}
-                    />
-                  </div>
-
-                  {/* Detected Note - Always visible to prevent layout shifts */}
-                  <div className="text-center text-lg font-bold text-yellow-300">
-                    זיהיתי: {detectedNote || "—"}
-                  </div>
-                </div>
-              </div>
-            )}
+            {/* Listen mode: right note, wrong octave — hint instead of a lost heart */}
+            <AnimatePresence>
+              {isListening && micHint && (
+                <motion.div
+                  key={micHint.key}
+                  role="status"
+                  initial={reduce ? false : { opacity: 0, y: -20 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.25 }}
+                  className="pointer-events-none absolute left-1/2 top-12 z-50 -translate-x-1/2"
+                >
+                  <span className="whitespace-nowrap rounded-full border border-amber-300/40 bg-amber-400/25 px-4 py-1.5 text-sm font-bold text-amber-100 backdrop-blur-sm sm:text-base">
+                    {t(`games.micMode.${micHint.type}`)}
+                  </span>
+                </motion.div>
+              )}
+            </AnimatePresence>
 
             {/* Main game area */}
             <div className="mt-4 flex min-h-0 flex-1 flex-col gap-3 overflow-hidden lg:grid lg:flex-none lg:grid-cols-[0.95fr_1.05fr] lg:items-start landscape:mt-2 landscape:grid landscape:flex-none landscape:grid-cols-[0.95fr_1.05fr] landscape:items-start landscape:gap-2">
               {/* Note hero card */}
               <motion.div
-                key={`${progress.currentNote?.pitch || progress.currentNote?.englishName || progress.currentNote?.note || "none"}`}
+                // Question number in the key: a repeated note still animates in
+                key={`${questionSerial}-${progress.currentNote?.pitch || progress.currentNote?.englishName || progress.currentNote?.note || "none"}`}
                 initial={reduce ? false : { opacity: 0.9, y: 8, scale: 0.98 }}
                 animate={
                   reduce ? { opacity: 1 } : { opacity: 1, y: 0, scale: 1 }
@@ -2416,7 +2434,7 @@ export function NotesRecognitionGame() {
                 {/* Mobile / small screens: grouped grid */}
                 <div
                   ref={baseNotesRegionRef}
-                  className="relative grid min-h-0 flex-1 grid-cols-2 gap-1 overflow-y-auto overflow-x-visible pr-1 lg:hidden landscape:grid-cols-3 landscape:gap-1.5"
+                  className={`relative grid min-h-0 flex-1 grid-cols-2 gap-1 overflow-y-auto overflow-x-visible pr-1 lg:hidden landscape:grid-cols-3 landscape:gap-1.5 ${isListening ? "portrait:pb-14" : ""}`}
                 >
                   {groupedMobileNotes.map((group) =>
                     renderMobileNoteGroup(group)
@@ -2444,36 +2462,71 @@ export function NotesRecognitionGame() {
             </div>
           </div>
 
-          {/* Listen Button (feature-flagged off for now) */}
-          {SHOW_LISTEN_BUTTON && progress.isStarted && !progress.isFinished && (
-            <div
-              className={`fixed bottom-6 z-50 ${isRTL ? "left-6" : "right-6"}`}
-            >
-              <button
-                onClick={toggleAudioInput}
-                className={`flex touch-manipulation items-center gap-2 rounded-full border-2 border-white/20 bg-white/10 px-4 py-3 text-base font-bold text-white shadow-[0_4px_16px_rgba(0,0,0,0.1)] backdrop-blur-md transition-all duration-200 hover:bg-white/15 active:scale-[0.98] motion-reduce:transition-none sm:gap-3 sm:px-5 sm:py-4 sm:text-lg ${
-                  isListening ? "animate-pulse" : ""
-                }`}
-                aria-label={
-                  isListening
-                    ? t("games.actions.stopListening")
-                    : t("games.actions.listen")
-                }
+          {/* Live mic status + mic errors. Display only, in the corner: it
+              never takes taps and never pushes the staff or answers around. */}
+          {SHOW_LISTEN_BUTTON &&
+            progress.isStarted &&
+            !progress.isFinished &&
+            (isListening || micError) && (
+              <div
+                className={`pointer-events-none fixed bottom-4 z-50 flex max-w-[calc(100vw-2rem)] flex-col items-end gap-2 ${isRTL ? "left-4" : "right-4"}`}
               >
-                {isListening ? (
-                  <FaMicrophoneSlash className="h-5 w-5 flex-shrink-0 sm:h-6 sm:w-6" />
-                ) : (
-                  <FaMicrophone className="h-5 w-5 flex-shrink-0 sm:h-6 sm:w-6" />
+                {micError && !isListening && (
+                  <div
+                    role="alert"
+                    className="max-w-xs rounded-2xl border border-rose-300/40 bg-rose-500/85 px-4 py-3 text-sm font-semibold text-white shadow-lg"
+                  >
+                    {t("games.micMode.unavailable")}
+                  </div>
                 )}
-                <span>
-                  {isListening
-                    ? t("games.actions.stop")
-                    : t("games.actions.listen")}
-                </span>
-              </button>
-            </div>
-          )}
+                {isListening && (
+                  <MicStatusPill
+                    subscribe={micSubscribe}
+                    heardLabel={detectedNote}
+                  />
+                )}
+              </div>
+            )}
         </>
+      )}
+
+      {/* Pause overlay (trail / daily challenge — fixed note pool, nothing to configure) */}
+      {isPaused && progress.isStarted && !progress.isFinished && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("games.pauseOverlay.title")}
+        >
+          <div className="mx-4 w-full max-w-xs rounded-2xl border border-white/20 bg-white/10 p-6 text-center shadow-lg backdrop-blur-md">
+            <h2 className="mb-5 text-2xl font-bold text-white">
+              {t("games.pauseOverlay.title")}
+            </h2>
+            <button
+              type="button"
+              autoFocus
+              onClick={() => setIsPaused(false)}
+              className="mb-3 min-h-[48px] w-full touch-manipulation rounded-2xl bg-indigo-500 px-4 py-3 text-lg font-bold text-white shadow-lg transition-colors hover:bg-indigo-400"
+            >
+              {t("games.pauseOverlay.resume")}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                navigate(
+                  nodeId
+                    ? `/trail?path=${getTrailTabForNode(nodeId) || "treble"}`
+                    : "/"
+                )
+              }
+              className="min-h-[44px] w-full touch-manipulation rounded-2xl border border-white/20 bg-white/10 px-4 py-2 text-base font-semibold text-white/90 transition-colors hover:bg-white/20"
+            >
+              {nodeId
+                ? t("games.gameOver.backToTrail")
+                : t("games.gameOver.exit")}
+            </button>
+          </div>
+        </div>
       )}
 
       {/* Accidentals picker (mobile): spotlight overlay anchored to the pressed base note */}

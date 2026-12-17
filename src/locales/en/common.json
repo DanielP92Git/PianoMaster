@@ -751,6 +751,17 @@
       "backToTrail": "Back to Trail",
       "backToGames": "Back to Games"
     },
+    "micMode": {
+      "listening": "Listening to your piano",
+      "heard": "I heard: {{note}}",
+      "octaveHigher": "Right note! Try it lower",
+      "octaveLower": "Right note! Try it higher",
+      "unavailable": "I can't use the microphone. Ask a grown-up to allow it, or tap your answer."
+    },
+    "pauseOverlay": {
+      "title": "Paused",
+      "resume": "Keep playing"
+    },
     "engagement": {
       "combo": "Combo",
       "fast": "FAST!",
