@@ -230,3 +230,48 @@ describe("usePitchDetection adaptive RMS gate (quiet mics, e.g. iPad)", () => {
     expect(onPitchDetected).not.toHaveBeenCalled();
   });
 });
+
+describe("usePitchDetection uses the latest callbacks while listening", () => {
+  const origRaf = global.requestAnimationFrame;
+  const origCaf = global.cancelAnimationFrame;
+  let frames;
+  beforeEach(() => {
+    frames = [];
+    global.requestAnimationFrame = vi.fn((cb) => {
+      frames.push(cb);
+      return frames.length;
+    });
+    global.cancelAnimationFrame = vi.fn();
+  });
+  afterEach(() => {
+    global.requestAnimationFrame = origRaf;
+    global.cancelAnimationFrame = origCaf;
+  });
+
+  test("a callback passed after the mic started receives later frames", async () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    const { result, rerender } = renderHook(
+      ({ cb }) =>
+        usePitchDetection({ rmsThreshold: 0.01, onPitchDetected: cb }),
+      { initialProps: { cb: first } }
+    );
+
+    await act(async () => {
+      await result.current.startListening({
+        analyserNode: makeSineAnalyser(0.2),
+        sampleRate: 44100,
+      });
+    });
+    expect(first).toHaveBeenCalledTimes(1);
+
+    // The game re-renders with a new callback (new question, new settings…)
+    rerender({ cb: second });
+    act(() => {
+      frames[frames.length - 1]();
+    });
+
+    expect(second).toHaveBeenCalledTimes(1);
+    expect(first).toHaveBeenCalledTimes(1);
+  });
+});

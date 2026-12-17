@@ -147,6 +147,19 @@ export function usePitchDetection({
   const detectedNoteRef = useRef(null);
   const detectedFrequencyRef = useRef(-1);
 
+  // The detect loop is created once per startListening() and then runs for the
+  // whole listening session. Read callbacks and thresholds through refs so it
+  // always uses the latest ones, never the copies from the render that
+  // started the mic (a stale callback here scores notes against old game state).
+  const onPitchDetectedRef = useRef(onPitchDetected);
+  const onLevelChangeRef = useRef(onLevelChange);
+  const rmsThresholdRef = useRef(rmsThreshold);
+  const clarityThresholdRef = useRef(clarityThreshold);
+  onPitchDetectedRef.current = onPitchDetected;
+  onLevelChangeRef.current = onLevelChange;
+  rmsThresholdRef.current = rmsThreshold;
+  clarityThresholdRef.current = clarityThreshold;
+
   /** Set of subscriber callbacks notified once per detect-loop frame. */
   const subscribersRef = useRef(null);
   if (subscribersRef.current === null) subscribersRef.current = new Set();
@@ -360,7 +373,7 @@ export function usePitchDetection({
         const currentAnalyser = currentAnalyserRef.current;
         const currentSampleRate = currentSampleRateRef.current;
         // Start at the configured gate; quiet frames pull the floor down fast.
-        noiseFloorRef.current = rmsThreshold / NOISE_FLOOR_RATIO;
+        noiseFloorRef.current = rmsThresholdRef.current / NOISE_FLOOR_RATIO;
 
         const detectLoop = () => {
           if (
@@ -399,7 +412,7 @@ export function usePitchDetection({
           // rises slowly, so a sustained note doesn't raise its own gate.
           const floor = noiseFloorRef.current;
           const rmsGate = Math.min(
-            rmsThreshold,
+            rmsThresholdRef.current,
             Math.max(MIN_RMS_GATE, floor * NOISE_FLOOR_RATIO)
           );
           rmsGateRef.current = rmsGate;
@@ -407,7 +420,7 @@ export function usePitchDetection({
             floor +
             (level - floor) *
               (level < floor ? NOISE_FLOOR_FALL : NOISE_FLOOR_RISE);
-          if (onLevelChange) onLevelChange(level);
+          if (onLevelChangeRef.current) onLevelChangeRef.current(level);
 
           // McLeod Pitch Method via pitchy (ALGO-01)
           if (__PERF_MARKS) performance.mark("findPitch-start");
@@ -427,12 +440,16 @@ export function usePitchDetection({
           // RMS gate — reject silence/low-volume noise that incidentally scores high
           // clarity. Without this, ambient room noise (fan, talking, typing) can emit a
           // false pitch and be scored as a wrong answer in the games.
-          if (clarity >= clarityThreshold && pitch > 0 && level >= rmsGate) {
+          if (
+            clarity >= clarityThresholdRef.current &&
+            pitch > 0 &&
+            level >= rmsGate
+          ) {
             const note = frequencyToNote(pitch);
             detectedFrequencyRef.current = pitch;
             detectedNoteRef.current = note;
-            if (onPitchDetected && note) {
-              onPitchDetected(note, pitch);
+            if (onPitchDetectedRef.current && note) {
+              onPitchDetectedRef.current(note, pitch);
             }
           } else {
             detectedFrequencyRef.current = -1;
@@ -453,16 +470,7 @@ export function usePitchDetection({
         throw error;
       }
     },
-    [
-      analyserNode,
-      sampleRate,
-      clarityThreshold,
-      rmsThreshold,
-      initDetector,
-      onLevelChange,
-      onPitchDetected,
-      notifySubscribers,
-    ]
+    [analyserNode, sampleRate, initDetector, notifySubscribers]
   );
 
   // ---------------------------------------------------------------------------
