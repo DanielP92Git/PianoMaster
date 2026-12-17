@@ -2236,7 +2236,8 @@ export function NotesRecognitionGame() {
           {/* HUD */}
           <div className="relative mx-auto w-full max-w-5xl px-3 pt-2 sm:px-6 sm:pt-3 landscape:pt-1">
             <StageCard className="px-3 py-2 sm:px-4 sm:py-2 landscape:py-1">
-              <div className="flex items-center justify-between gap-2">
+              {/* Wraps on narrow portrait screens, so no control is pushed off-screen */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 {!progress.isFinished ? (
                   <BackButton
                     to={
@@ -2286,6 +2287,46 @@ export function NotesRecognitionGame() {
                   <div className="flex flex-shrink-0 items-center gap-2">
                     {/* Lives hearts */}
                     <LivesDisplay lives={lives} totalLives={INITIAL_LIVES} />
+
+                    {/* Listen (mic) toggle. In the top bar so it never floats
+                        over the answer buttons. Label shows from sm up. */}
+                    {SHOW_LISTEN_BUTTON && (
+                      <button
+                        type="button"
+                        onClick={toggleAudioInput}
+                        aria-pressed={isListening}
+                        aria-label={
+                          isListening
+                            ? t("games.actions.stopListening")
+                            : t("games.actions.listen")
+                        }
+                        className={`flex min-h-[40px] min-w-[40px] touch-manipulation items-center justify-center gap-2 rounded-full border px-2.5 py-2 text-xs font-semibold text-white shadow-[0_2px_12px_rgba(0,0,0,0.08)] backdrop-blur-md transition-all duration-200 active:scale-[0.98] motion-reduce:transition-none sm:px-3 sm:text-sm ${
+                          isListening
+                            ? "border-green-300/60 bg-green-500/30 hover:bg-green-500/40"
+                            : "border-white/20 bg-white/10 hover:bg-white/20"
+                        }`}
+                      >
+                        {isListening ? (
+                          <FaMicrophoneSlash
+                            className="h-4 w-4 flex-shrink-0"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <FaMicrophone
+                            className="h-4 w-4 flex-shrink-0"
+                            aria-hidden="true"
+                          />
+                        )}
+                        {/* Label only when off and there is room. When on, the
+                            icon + green tint say it — a "Stop" label next to
+                            the Pause button reads as the same button. */}
+                        {!isListening && (
+                          <span className="hidden lg:inline">
+                            {t("games.actions.listen")}
+                          </span>
+                        )}
+                      </button>
+                    )}
 
                     <button
                       onClick={handlePauseGame}
@@ -2393,7 +2434,7 @@ export function NotesRecognitionGame() {
                 {/* Mobile / small screens: grouped grid */}
                 <div
                   ref={baseNotesRegionRef}
-                  className="relative grid min-h-0 flex-1 grid-cols-2 gap-1 overflow-y-auto overflow-x-visible pr-1 lg:hidden landscape:grid-cols-3 landscape:gap-1.5"
+                  className={`relative grid min-h-0 flex-1 grid-cols-2 gap-1 overflow-y-auto overflow-x-visible pr-1 lg:hidden landscape:grid-cols-3 landscape:gap-1.5 ${isListening ? "portrait:pb-14" : ""}`}
                 >
                   {groupedMobileNotes.map((group) =>
                     renderMobileNoteGroup(group)
@@ -2421,55 +2462,31 @@ export function NotesRecognitionGame() {
             </div>
           </div>
 
-          {/* Listen button + live mic status. Fixed in the corner so turning
-              the mic on never pushes the staff or the answers around. */}
-          {SHOW_LISTEN_BUTTON && progress.isStarted && !progress.isFinished && (
-            <div
-              className={`fixed bottom-6 z-50 flex max-w-[calc(100vw-3rem)] flex-col gap-2 ${isRTL ? "left-6" : "right-6"} items-end`}
-            >
-              {micError && !isListening && (
-                <div
-                  role="alert"
-                  className="max-w-xs rounded-2xl border border-rose-300/40 bg-rose-500/85 px-4 py-3 text-sm font-semibold text-white shadow-lg"
-                >
-                  {t("games.micMode.unavailable")}
-                </div>
-              )}
-              {/* Portrait: status above the button, so the pair stays narrow
-                  and leaves the answer buttons reachable. */}
+          {/* Live mic status + mic errors. Display only, in the corner: it
+              never takes taps and never pushes the staff or answers around. */}
+          {SHOW_LISTEN_BUTTON &&
+            progress.isStarted &&
+            !progress.isFinished &&
+            (isListening || micError) && (
               <div
-                className={`flex flex-col items-end gap-2 landscape:flex-row landscape:items-center`}
+                className={`pointer-events-none fixed bottom-4 z-50 flex max-w-[calc(100vw-2rem)] flex-col items-end gap-2 ${isRTL ? "left-4" : "right-4"}`}
               >
+                {micError && !isListening && (
+                  <div
+                    role="alert"
+                    className="max-w-xs rounded-2xl border border-rose-300/40 bg-rose-500/85 px-4 py-3 text-sm font-semibold text-white shadow-lg"
+                  >
+                    {t("games.micMode.unavailable")}
+                  </div>
+                )}
                 {isListening && (
                   <MicStatusPill
                     subscribe={micSubscribe}
                     heardLabel={detectedNote}
                   />
                 )}
-                <button
-                  onClick={toggleAudioInput}
-                  className="flex touch-manipulation items-center gap-2 rounded-full border-2 border-white/20 bg-white/10 px-4 py-3 text-base font-bold text-white shadow-[0_4px_16px_rgba(0,0,0,0.1)] backdrop-blur-md transition-all duration-200 hover:bg-white/15 active:scale-[0.98] motion-reduce:transition-none sm:gap-3 sm:px-5 sm:py-4 sm:text-lg"
-                  aria-pressed={isListening}
-                  aria-label={
-                    isListening
-                      ? t("games.actions.stopListening")
-                      : t("games.actions.listen")
-                  }
-                >
-                  {isListening ? (
-                    <FaMicrophoneSlash className="h-5 w-5 flex-shrink-0 sm:h-6 sm:w-6" />
-                  ) : (
-                    <FaMicrophone className="h-5 w-5 flex-shrink-0 sm:h-6 sm:w-6" />
-                  )}
-                  <span>
-                    {isListening
-                      ? t("games.actions.stop")
-                      : t("games.actions.listen")}
-                  </span>
-                </button>
               </div>
-            </div>
-          )}
+            )}
         </>
       )}
 
