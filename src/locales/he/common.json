@@ -751,6 +751,17 @@
       "backToTrail": "חזרה למסלול",
       "backToGames": "חזרה למשחקים"
     },
+    "micMode": {
+      "listening": "מאזין לנגינה",
+      "heard": "זיהיתי: {{note}}",
+      "octaveHigher": "התו נכון! נסו אותו נמוך יותר",
+      "octaveLower": "התו נכון! נסו אותו גבוה יותר",
+      "unavailable": "לא הצלחתי להפעיל את המיקרופון. בקשו ממבוגר לאשר אותו, או בחרו תשובה במסך."
+    },
+    "pauseOverlay": {
+      "title": "הפסקה",
+      "resume": "ממשיכים לנגן"
+    },
     "engagement": {
       "combo": "קומבו",
       "fast": "מהיר!",

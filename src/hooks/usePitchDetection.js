@@ -20,6 +20,14 @@ const __PERF_MARKS =
 /** Minimum McLeod clarity score required to emit a pitch detection (ALGO-02). */
 export const PITCH_CLARITY_THRESHOLD = 0.9;
 
+// Adaptive RMS gate (detect loop): emit only when the level is this many times
+// above the tracked noise floor (~10 dB), and never below MIN_RMS_GATE.
+const NOISE_FLOOR_RATIO = 3;
+const MIN_RMS_GATE = 0.002;
+// Per-frame smoothing toward the current level: fast down, slow up (~8s at 60Hz).
+const NOISE_FLOOR_FALL = 0.2;
+const NOISE_FLOOR_RISE = 0.002;
+
 /** Chromatic note names (index 0 = C). */
 export const NOTE_NAMES = [
   "C",
@@ -89,7 +97,7 @@ export function frequencyToNote(hz) {
  * @param {Function} [options.onPitchDetected=null] - (note, frequency) => void
  * @param {Function} [options.onLevelChange=null] - (level) => void
  * @param {Object}  [options.noteFrequencies] - Legacy param (ignored by pitchy path)
- * @param {number}  [options.rmsThreshold=0.01] - Legacy param (kept for compat)
+ * @param {number}  [options.rmsThreshold=0.01] - Min RMS audio level to emit a pitch (silence gate)
  * @param {number}  [options.tolerance=0.05] - Legacy param (kept for compat)
  * @param {AnalyserNode|null} [options.analyserNode=null] - Shared analyser (ARCH-02)
  * @param {number|null} [options.sampleRate=null] - Sample rate of shared analyser
@@ -103,8 +111,11 @@ export function usePitchDetection({
   onLevelChange = null,
   // Legacy params kept for backward compat — ignored by pitchy path
   noteFrequencies: _noteFrequencies,
-  rmsThreshold = 0.01,
   tolerance: _tolerance = 0.05,
+  // Minimum RMS audio level required to emit a detected pitch. Gates out
+  // silence/low-volume noise in the pitchy detect loop (also used by the
+  // deprecated autocorrelation shim).
+  rmsThreshold = 0.01,
   // NEW: shared analyser from AudioContextProvider (ARCH-02)
   analyserNode = null,
   sampleRate = null,
@@ -130,8 +141,24 @@ export function usePitchDetection({
   // and re-render themselves in isolation; game logic already reads the live
   // values through the onPitchDetected / onLevelChange callbacks below.
   const audioLevelRef = useRef(0);
+  // Tracked mic noise floor (RMS) for the adaptive volume gate — see detectLoop.
+  const noiseFloorRef = useRef(0);
+  const rmsGateRef = useRef(0);
   const detectedNoteRef = useRef(null);
   const detectedFrequencyRef = useRef(-1);
+
+  // The detect loop is created once per startListening() and then runs for the
+  // whole listening session. Read callbacks and thresholds through refs so it
+  // always uses the latest ones, never the copies from the render that
+  // started the mic (a stale callback here scores notes against old game state).
+  const onPitchDetectedRef = useRef(onPitchDetected);
+  const onLevelChangeRef = useRef(onLevelChange);
+  const rmsThresholdRef = useRef(rmsThreshold);
+  const clarityThresholdRef = useRef(clarityThreshold);
+  onPitchDetectedRef.current = onPitchDetected;
+  onLevelChangeRef.current = onLevelChange;
+  rmsThresholdRef.current = rmsThreshold;
+  clarityThresholdRef.current = clarityThreshold;
 
   /** Set of subscriber callbacks notified once per detect-loop frame. */
   const subscribersRef = useRef(null);
@@ -151,6 +178,7 @@ export function usePitchDetection({
       level: audioLevelRef.current,
       note: detectedNoteRef.current,
       frequency: detectedFrequencyRef.current,
+      rmsGate: rmsGateRef.current,
     });
     return () => {
       subscribersRef.current.delete(cb);
@@ -165,6 +193,7 @@ export function usePitchDetection({
       level: audioLevelRef.current,
       note: detectedNoteRef.current,
       frequency: detectedFrequencyRef.current,
+      rmsGate: rmsGateRef.current,
     };
     subs.forEach((cb) => {
       try {
@@ -343,6 +372,8 @@ export function usePitchDetection({
         // ---------------------------------------------------------------
         const currentAnalyser = currentAnalyserRef.current;
         const currentSampleRate = currentSampleRateRef.current;
+        // Start at the configured gate; quiet frames pull the floor down fast.
+        noiseFloorRef.current = rmsThresholdRef.current / NOISE_FLOOR_RATIO;
 
         const detectLoop = () => {
           if (
@@ -371,7 +402,25 @@ export function usePitchDetection({
           }
           const level = Math.sqrt(sum / len);
           audioLevelRef.current = level;
-          if (onLevelChange) onLevelChange(level);
+
+          // Adaptive RMS gate. Mic gain differs a lot between devices: with
+          // autoGainControl off, iOS delivers a far quieter raw signal than
+          // Android, so a loud piano note can sit under a fixed threshold.
+          // Gate on NOISE_FLOOR_RATIO x the tracked noise floor instead,
+          // capped at rmsThreshold (never stricter than configured) and
+          // floored at MIN_RMS_GATE. The floor falls fast in quiet frames and
+          // rises slowly, so a sustained note doesn't raise its own gate.
+          const floor = noiseFloorRef.current;
+          const rmsGate = Math.min(
+            rmsThresholdRef.current,
+            Math.max(MIN_RMS_GATE, floor * NOISE_FLOOR_RATIO)
+          );
+          rmsGateRef.current = rmsGate;
+          noiseFloorRef.current =
+            floor +
+            (level - floor) *
+              (level < floor ? NOISE_FLOOR_FALL : NOISE_FLOOR_RISE);
+          if (onLevelChangeRef.current) onLevelChangeRef.current(level);
 
           // McLeod Pitch Method via pitchy (ALGO-01)
           if (__PERF_MARKS) performance.mark("findPitch-start");
@@ -388,12 +437,19 @@ export function usePitchDetection({
             );
 
           // ALGO-02: clarity gate — reject weak/ambiguous detections
-          if (clarity >= clarityThreshold && pitch > 0) {
+          // RMS gate — reject silence/low-volume noise that incidentally scores high
+          // clarity. Without this, ambient room noise (fan, talking, typing) can emit a
+          // false pitch and be scored as a wrong answer in the games.
+          if (
+            clarity >= clarityThresholdRef.current &&
+            pitch > 0 &&
+            level >= rmsGate
+          ) {
             const note = frequencyToNote(pitch);
             detectedFrequencyRef.current = pitch;
             detectedNoteRef.current = note;
-            if (onPitchDetected && note) {
-              onPitchDetected(note, pitch);
+            if (onPitchDetectedRef.current && note) {
+              onPitchDetectedRef.current(note, pitch);
             }
           } else {
             detectedFrequencyRef.current = -1;
@@ -414,15 +470,7 @@ export function usePitchDetection({
         throw error;
       }
     },
-    [
-      analyserNode,
-      sampleRate,
-      clarityThreshold,
-      initDetector,
-      onLevelChange,
-      onPitchDetected,
-      notifySubscribers,
-    ]
+    [analyserNode, sampleRate, initDetector, notifySubscribers]
   );
 
   // ---------------------------------------------------------------------------
